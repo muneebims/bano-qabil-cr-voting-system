@@ -52,7 +52,7 @@ export const Hero: React.FC<HeroProps> = ({
           </div>
 
           <h1 className="text-4xl sm:text-5xl lg:text-6xl font-light tracking-tight text-white">
-            Choose Your <span className="font-bold text-emerald-400 italic">Representative</span>
+           Choose Your <span className="font-bold text-emerald-400 italic">{roleFullTitle}</span>
           </h1>
 
           <p className="mt-3 text-slate-400 text-sm sm:text-base max-w-xl mx-auto leading-relaxed">
