@@ -161,7 +161,7 @@ export const Hero: React.FC<HeroProps> = ({
           </div>
 
           {/* Real-time Candidate Standings Preview */}
-          <div className="mt-6 pt-6 border-t border-white/5 grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="mt-6 pt-6 border-t border-white/5 grid grid-cols-1 m:grid-cols-2 lg:grid-cols-3 gap-4">
             {candidates.map((candidate, idx) => {
               const candPercent = totalVotes > 0 ? Math.round((candidate.votes / totalVotes) * 100) : 0;
               return (
