@@ -27,7 +27,8 @@ import {
   WinnerResult,
   ElectionState,
   DEFAULT_MAX_VOTES,
-  ElectionHistoryItem
+  ElectionHistoryItem,
+  getRoleFullTitle
 } from '../types';
 import { INITIAL_CANDIDATES } from '../data/initialCandidates';
 import { validateStudentId, generateReceiptCode } from '../utils/validation';
@@ -47,9 +48,19 @@ export interface VoteStatusResult {
   status: 'valid_voted' | 'valid_not_voted' | 'invalid_id' | 'unauthorized_id';
 }
 
+interface ElectionConfigInput {
+  title: string;
+  electionRole: string;
+  maxVotes: number;
+  idPrefix: string;
+}
+
 interface ElectionContextType {
-  // Election state
   electionId: string;
+  title: string;
+  electionRole: string;
+  roleFullTitle: string;
+  idPrefix: string;
   candidates: Candidate[];
   voteRecords: VoteRecord[];
   votedStudentIds: string[];
@@ -70,16 +81,16 @@ interface ElectionContextType {
   lastVoteReceipt: VoteRecord | null;
   electionHistory: ElectionHistoryItem[];
 
-  // Admin Auth state
   adminUser: User | null;
   isAdminLoggedIn: boolean;
 
-  // Actions
   castVote: (studentId: string, candidateId: string) => Promise<CastVoteResponse>;
   checkVoteStatus: (studentId: string) => Promise<VoteStatusResult>;
   verifyVoteStatus: (studentId: string) => VoteRecord | undefined;
   resetElectionData: () => Promise<{ success: boolean; message: string }>;
   updateMaxVotes: (newLimit: number) => Promise<{ success: boolean; message: string }>;
+  updateElectionConfig: (config: ElectionConfigInput) => Promise<{ success: boolean; message: string }>;
+  saveCandidates: (updatedCandidates: Candidate[]) => Promise<{ success: boolean; message: string }>;
   togglePause: () => Promise<{ success: boolean; message: string }>;
   toggleSound: () => void;
   openWinnerModal: () => void;
@@ -99,8 +110,10 @@ const COMMISSIONER_ADMIN_EMAIL = 'muhammadmuneebims@gmail.com';
 
 export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [electionState, setElectionState] = useState<ElectionState>({
-    electionId: 'bq_cr_2025_v1',
-    title: 'Bano Qabil CR Election 2025',
+    electionId: 'hitms_vote_2026_v1',
+    title: 'HITMS CR Voting 2026',
+    electionRole: 'CR',
+    idPrefix: '',
     version: 1,
     candidates: INITIAL_CANDIDATES.map(c => ({ ...c, votes: 0 })),
     voteRecords: [],
@@ -120,25 +133,22 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [adminUser, setAdminUser] = useState<User | null>(null);
   const [isAdminLoggedIn, setIsAdminLoggedIn] = useState<boolean>(false);
 
-  // Ref to track celebration fanfare trigger per election ID
   const celebrationTriggeredElectionId = useRef<string | null>(null);
 
-  // Check if a Firebase User is authorized as Commissioner Administrator using /admins/{uid} and Firestore authorization
+  // Sync browser tab title dynamically whenever the election title changes
+  useEffect(() => {
+    document.title = `${electionState.title} | HITMS`;
+  }, [electionState.title]);
+
   const verifyAdminAuthorization = useCallback(async (user: User | null): Promise<boolean> => {
     if (!user) return false;
-    
     try {
-      // 1. Check if user's UID is in /admins/{uid} collection
       const adminDocByUid = await getDoc(doc(db, 'admins', user.uid));
-      if (adminDocByUid.exists()) {
-        return true;
-      }
+      if (adminDocByUid.exists()) return true;
 
-      // 2. Check if user's email is in /admins/{email} collection
       if (user.email) {
         const adminDocByEmail = await getDoc(doc(db, 'admins', user.email.toLowerCase()));
         if (adminDocByEmail.exists()) {
-          // Provision /admins/{uid} for seamless rule evaluations
           await setDoc(doc(db, 'admins', user.uid), {
             email: user.email.toLowerCase(),
             displayName: user.displayName || 'Commissioner',
@@ -148,9 +158,7 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           return true;
         }
 
-        // 3. Check for designated primary commissioner email
         if (user.email.toLowerCase() === COMMISSIONER_ADMIN_EMAIL.toLowerCase()) {
-          // Automatically seed the /admins/{uid} document so security rules evaluate exists(/admins/{uid}) to true
           await setDoc(doc(db, 'admins', user.uid), {
             email: user.email.toLowerCase(),
             displayName: user.displayName || 'Election Commissioner',
@@ -169,18 +177,12 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return false;
   }, []);
 
-  // Monitor Firebase Auth state
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (user) {
         const isAuthAdmin = await verifyAdminAuthorization(user);
-        if (isAuthAdmin) {
-          setAdminUser(user);
-          setIsAdminLoggedIn(true);
-        } else {
-          setAdminUser(null);
-          setIsAdminLoggedIn(false);
-        }
+        setAdminUser(isAuthAdmin ? user : null);
+        setIsAdminLoggedIn(isAuthAdmin);
       } else {
         setAdminUser(null);
         setIsAdminLoggedIn(false);
@@ -189,7 +191,7 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return () => unsubscribe();
   }, [verifyAdminAuthorization]);
 
-  // 1. REALTIME FIRESTORE LISTENER FOR THE CURRENT ELECTION
+  // Real-time Firestore listener for master election document
   useEffect(() => {
     setIsLoading(true);
     const electionDocRef = doc(db, 'elections', CURRENT_ELECTION_DOC);
@@ -199,10 +201,12 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       async (snapshot) => {
         if (snapshot.exists()) {
           const data = snapshot.data();
-          const electionId = data.electionId || 'bq_cr_2025_v1';
+          const electionId = data.electionId || 'hitms_vote_2026_v1';
           const maxVotes = typeof data.maxVotes === 'number' && data.maxVotes > 0 ? data.maxVotes : DEFAULT_MAX_VOTES;
-          
-          // Map candidates ensuring 0 baseline
+          const electionRole = (data.electionRole || 'CR').trim();
+          const title = (data.title || `HITMS ${electionRole} Voting 2026`).trim();
+          const idPrefix = (data.idPrefix || '').trim();
+
           const candidatesData: Candidate[] = Array.isArray(data.candidates) && data.candidates.length > 0
             ? data.candidates.map((c: any) => ({
                 ...c,
@@ -219,7 +223,9 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           setElectionState(prev => ({
             ...prev,
             electionId,
-            title: data.title || 'Bano Qabil CR Election 2025',
+            title,
+            electionRole,
+            idPrefix,
             version: data.version || 1,
             candidates: candidatesData,
             status: currentStatus,
@@ -231,10 +237,11 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           }));
           setIsLoading(false);
         } else {
-          // Initialize fresh election doc in Firestore with 0 votes
           const initialData = {
-            electionId: 'bq_cr_2025_v1',
-            title: 'Bano Qabil CR Election 2025',
+            electionId: 'hitms_vote_2026_v1',
+            title: 'HITMS CR Voting 2026',
+            electionRole: 'CR',
+            idPrefix: '',
             version: 1,
             candidates: INITIAL_CANDIDATES.map(c => ({ ...c, votes: 0 })),
             status: 'ACTIVE',
@@ -260,7 +267,7 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       },
       (err) => {
         console.error('Firestore onSnapshot error:', err);
-        setError('Unable to connect to the voting server. Please check your network.');
+        setError('Unable to connect to the HITMS voting server. Please check your network.');
         setIsLoading(false);
       }
     );
@@ -268,12 +275,12 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return () => unsubscribe();
   }, []);
 
-  // 2. REALTIME LISTENER FOR VOTE AUDIT RECORDS IN CURRENT ELECTION
+  // Real-time listener for vote audit records
   useEffect(() => {
     if (!electionState.electionId) return;
 
     const votesCollectionRef = collection(db, 'elections', electionState.electionId, 'votes');
-    const votesQuery = query(votesCollectionRef, orderBy('voteNumber', 'desc'), limit(150));
+    const votesQuery = query(votesCollectionRef, orderBy('voteNumber', 'desc'), limit(500));
 
     const unsubscribeVotes = onSnapshot(
       votesQuery,
@@ -303,7 +310,6 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return () => unsubscribeVotes();
   }, [electionState.electionId]);
 
-  // Derived Values
   const maxVotes = electionState.maxVotes || DEFAULT_MAX_VOTES;
   const totalVotes = electionState.totalVotes || 0;
   const remainingVotes = Math.max(0, maxVotes - totalVotes);
@@ -312,22 +318,25 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const isCompleted = isFull || electionState.status === 'COMPLETED';
   const isPaused = electionState.status === 'PAUSED' && !isCompleted;
   const isActive = electionState.status === 'ACTIVE' && !isCompleted && !isPaused;
+  const roleFullTitle = getRoleFullTitle(electionState.electionRole);
 
-  // Calculate Winner
+  // Multi-candidate winner & tie calculation
   const winnerResult: WinnerResult | null = React.useMemo(() => {
     const candidates = electionState.candidates;
     if (!candidates || candidates.length === 0) return null;
 
     const sorted = [...candidates].sort((a, b) => b.votes - a.votes);
-    const [c1, c2] = sorted;
-
-    const isTie = c1 && c2 ? c1.votes === c2.votes : false;
-    const winnerCandidate = isTie ? undefined : c1;
-    const voteDifference = c1 && c2 ? Math.abs(c1.votes - c2.votes) : 0;
+    const topVotes = sorted[0]?.votes ?? 0;
+    const topCandidates = sorted.filter(c => c.votes === topVotes);
+    const isTie = sorted.length > 1 && topCandidates.length > 1;
+    const winnerCandidate = isTie ? undefined : sorted[0];
+    const secondVotes = sorted[1]?.votes ?? 0;
+    const voteDifference = Math.max(0, topVotes - secondVotes);
 
     return {
       isTie,
       winnerCandidate,
+      tiedCandidates: isTie ? topCandidates : undefined,
       candidates: sorted,
       totalVotes,
       maxVotes,
@@ -336,7 +345,6 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   }, [electionState.candidates, totalVotes, maxVotes, electionState.completedAt]);
 
-  // Trigger celebration modal and audio on completion
   useEffect(() => {
     if (isCompleted && totalVotes >= maxVotes && celebrationTriggeredElectionId.current !== electionState.electionId) {
       celebrationTriggeredElectionId.current = electionState.electionId;
@@ -347,36 +355,24 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [isCompleted, totalVotes, maxVotes, electionState.electionId, electionState.soundEnabled]);
 
-  // Synchronous Vote Check for UI helpers
   const verifyVoteStatus = useCallback((studentId: string): VoteRecord | undefined => {
-    return electionState.voteRecords.find(r => r.studentId === studentId);
+    const clean = studentId.trim().toUpperCase();
+    return electionState.voteRecords.find(r => r.studentId.toUpperCase() === clean);
   }, [electionState.voteRecords]);
 
-  // Check Vote Status from Firestore (Awaited with Full 5-State Support)
   const checkVoteStatus = useCallback(async (studentId: string): Promise<VoteStatusResult> => {
-    // 1. Format validation
-    const validation = validateStudentId(studentId);
+    const validation = validateStudentId(studentId, electionState.idPrefix);
     if (!validation.isValid || !validation.cleanId) {
       return {
         hasVoted: false,
         status: 'invalid_id',
-        message: validation.error || 'Invalid Student ID. ID must be exactly 7 digits and start with 138 (e.g. 1384021).'
+        message: validation.error || 'Invalid HITMS Student ID.'
       };
     }
 
     const cleanId = validation.cleanId;
 
-    // 2. Unauthorized Student ID check (e.g., test blacklist '1389999' or database roster status)
-    if (cleanId === '1389999') {
-      return {
-        hasVoted: false,
-        status: 'unauthorized_id',
-        message: `Unauthorized Student ID. Student ID ${cleanId} is not registered in the authorized Bano Qabil cohort roster.`
-      };
-    }
-
     try {
-      // Check Firestore authorized_students collection if seeded
       try {
         const authDocRef = doc(db, 'authorized_students', cleanId);
         const authSnap = await getDoc(authDocRef);
@@ -384,14 +380,13 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           return {
             hasVoted: false,
             status: 'unauthorized_id',
-            message: `Unauthorized Student ID. Student ID ${cleanId} is not eligible to vote in this election.`
+            message: `Unauthorized Student ID. ${cleanId} is not eligible to vote in this HITMS election.`
           };
         }
       } catch {
-        // Fallthrough if table not yet populated
+        // Optional roster collection not seeded
       }
 
-      // 3. Check Firestore voter ledger in active election
       const voterDocRef = doc(db, 'elections', electionState.electionId, 'voted_students', cleanId);
       const voterSnap = await getDoc(voterDocRef);
 
@@ -403,7 +398,7 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           candidateId: voterData.candidateId,
           candidateName: voterData.candidateName,
           timestamp: voterData.timestamp || 'Recorded',
-          receiptCode: voterData.receiptCode || 'BQ-VERIFIED',
+          receiptCode: voterData.receiptCode || 'HITMS-VERIFIED',
           voteNumber: voterData.voteNumber || 1
         };
 
@@ -411,77 +406,62 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           hasVoted: true,
           voteRecord: record,
           status: 'valid_voted',
-          message: `You have already voted with Student ID ${cleanId}.`
+          message: `You have already voted with HITMS ID ${cleanId}.`
         };
       }
 
-      // 4. Eligible & Not Voted
       return {
         hasVoted: false,
         status: 'valid_not_voted',
-        message: `You have not voted yet with Student ID ${cleanId}. You are eligible to cast your vote.`
+        message: `Student ID ${cleanId} has not voted yet and is eligible.`
       };
     } catch (err) {
       console.error('Error verifying vote status in Firestore:', err);
-      // Local fallback
-      const localRec = electionState.voteRecords.find(r => r.studentId === cleanId);
+      const localRec = electionState.voteRecords.find(r => r.studentId.toUpperCase() === cleanId);
       if (localRec) {
         return {
           hasVoted: true,
           voteRecord: localRec,
           status: 'valid_voted',
-          message: `You have already voted with Student ID ${cleanId}.`
+          message: `You have already voted with HITMS ID ${cleanId}.`
         };
       }
       return {
         hasVoted: false,
         status: 'valid_not_voted',
-        message: `You have not voted yet with Student ID ${cleanId}. Eligible to vote.`
+        message: `Student ID ${cleanId} is eligible to vote.`
       };
     }
-  }, [electionState.electionId, electionState.voteRecords]);
+  }, [electionState.electionId, electionState.idPrefix, electionState.voteRecords]);
 
-  // SECURE ATOMIC VOTING VIA FIRESTORE TRANSACTION
   const castVote = useCallback(async (studentId: string, candidateId: string): Promise<CastVoteResponse> => {
-    // 1. Format validation
-    const validation = validateStudentId(studentId);
+    const validation = validateStudentId(studentId, electionState.idPrefix);
     if (!validation.isValid || !validation.cleanId) {
       return {
         success: false,
-        message: validation.error || 'Student ID must be exactly 7 digits and start with 138.'
+        message: validation.error || 'Please enter a valid HITMS Student ID.'
       };
     }
     const cleanId = validation.cleanId;
 
-    // 2. Unauthorized ID check
-    if (cleanId === '1389999') {
-      return {
-        success: false,
-        message: 'Unauthorized Student ID. You are not registered in the active class roster.'
-      };
-    }
-
     try {
       const currentDocRef = doc(db, 'elections', CURRENT_ELECTION_DOC);
 
-      // Execute atomic transaction
       const transactionResult = await runTransaction(db, async (transaction) => {
-        // Read current election document
         const electionSnap = await transaction.get(currentDocRef);
         if (!electionSnap.exists()) {
-          throw new Error('Unable to connect to the voting server. Election not initialized.');
+          throw new Error('Unable to connect to the HITMS voting server. Election not initialized.');
         }
 
         const data = electionSnap.data();
-        const electionId = data.electionId || 'bq_cr_2025_v1';
+        const electionId = data.electionId || 'hitms_vote_2026_v1';
+        const electionRole = data.electionRole || 'CR';
         const limitVotes = typeof data.maxVotes === 'number' && data.maxVotes > 0 ? data.maxVotes : DEFAULT_MAX_VOTES;
 
-        // Check if Election is Active
         if (data.status === 'PAUSED') {
-          throw new Error('Voting is temporarily paused by the commissioner.');
+          throw new Error('Voting is temporarily paused by the Election Commissioner.');
         }
 
-        // Check if limit already reached or election completed
         const existingCandidates: Candidate[] = Array.isArray(data.candidates)
           ? data.candidates.map((c: any) => ({
               ...c,
@@ -495,26 +475,19 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           throw new Error('Election vote capacity limit reached.');
         }
 
-        // Verify Candidate exists
         const candIndex = existingCandidates.findIndex(c => c.id === candidateId);
         if (candIndex === -1) {
-          throw new Error('Selected candidate not found on ballot.');
+          throw new Error('Selected candidate not found on the ballot.');
         }
 
-        // Check if Student ID has already voted in this specific election
         const voterDocRef = doc(db, 'elections', electionId, 'voted_students', cleanId);
         const voterSnap = await transaction.get(voterDocRef);
 
         if (voterSnap.exists()) {
-          throw new Error('You have already cast your vote.');
+          throw new Error('This HITMS Student ID has already cast a vote.');
         }
 
-        // Atomic Increment
         const newTotalVotes = currentTotal + 1;
-        if (newTotalVotes > limitVotes) {
-          throw new Error('Election vote capacity limit reached.');
-        }
-
         const targetCandidate = existingCandidates[candIndex];
         existingCandidates[candIndex] = {
           ...targetCandidate,
@@ -524,7 +497,7 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const isFinalVote = newTotalVotes >= limitVotes;
         const now = new Date();
         const timestampStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' - ' + now.toLocaleDateString();
-        const receiptCode = generateReceiptCode(cleanId, targetCandidate.id, newTotalVotes);
+        const receiptCode = generateReceiptCode(cleanId, candIndex, newTotalVotes, electionRole);
 
         const newReceipt: VoteRecord = {
           id: `VR-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -536,7 +509,6 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           voteNumber: newTotalVotes
         };
 
-        // 1. Mark student as voted in subcollection
         transaction.set(voterDocRef, {
           studentId: cleanId,
           candidateId: targetCandidate.id,
@@ -547,14 +519,12 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           createdAt: serverTimestamp()
         });
 
-        // 2. Add to votes ledger subcollection
         const voteAuditDocRef = doc(db, 'elections', electionId, 'votes', newReceipt.id);
         transaction.set(voteAuditDocRef, {
           ...newReceipt,
           createdAt: serverTimestamp()
         });
 
-        // 3. Update main election document
         const updatePayload: any = {
           candidates: existingCandidates,
           totalVotes: newTotalVotes,
@@ -577,7 +547,6 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       setLastVoteReceipt(transactionResult.receipt);
 
-      // Play audio feedback
       if (electionState.soundEnabled) {
         if (transactionResult.isFinalVote) {
           playCelebrationFanfare();
@@ -589,7 +558,7 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return {
         success: true,
         message: transactionResult.isFinalVote
-          ? `Final ${maxVotes}th vote successfully recorded! Election is now COMPLETED.`
+          ? `Final ${maxVotes}th vote recorded! Election is now COMPLETED.`
           : `Vote successfully cast for ${transactionResult.candidateName}!`,
         receipt: transactionResult.receipt,
         isFinalVote: transactionResult.isFinalVote
@@ -601,15 +570,14 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         message: err.message || 'Unable to connect to the voting server. Please try again.'
       };
     }
-  }, [electionState.soundEnabled, maxVotes]);
+  }, [electionState.idPrefix, electionState.soundEnabled, maxVotes]);
 
-  // Admin: Update Maximum Votes Limit in Firebase (Protected)
-  const updateMaxVotes = useCallback(async (newLimit: number): Promise<{ success: boolean; message: string }> => {
+  // Admin: Update Election Title, Role (CR / President / etc.), Vote Cap & ID Prefix
+  const updateElectionConfig = useCallback(async (config: ElectionConfigInput): Promise<{ success: boolean; message: string }> => {
     if (!isAdminLoggedIn || !auth.currentUser) {
-      return { success: false, message: 'Unauthorized: Commissioner administrator login required.' };
+      return { success: false, message: 'Unauthorized: Commissioner login required.' };
     }
-
-    if (newLimit < 1) {
+    if (config.maxVotes < 1) {
       return { success: false, message: 'Maximum votes must be at least 1.' };
     }
 
@@ -625,11 +593,16 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ? data.candidates.reduce((acc: number, c: any) => acc + (c.votes || 0), 0)
         : 0;
 
-      const isCompletedNow = currentTotal >= newLimit;
+      const isCompletedNow = currentTotal >= config.maxVotes;
+      const cleanRole = (config.electionRole || 'CR').trim();
+      const cleanTitle = (config.title || `HITMS ${cleanRole} Voting`).trim();
 
       await setDoc(currentDocRef, {
         ...data,
-        maxVotes: newLimit,
+        title: cleanTitle,
+        electionRole: cleanRole,
+        idPrefix: (config.idPrefix || '').trim().toUpperCase(),
+        maxVotes: config.maxVotes,
         status: isCompletedNow ? 'COMPLETED' : (data.status === 'PAUSED' ? 'PAUSED' : 'ACTIVE'),
         completedAt: isCompletedNow ? (data.completedAt || new Date().toLocaleString()) : null,
         updatedAt: serverTimestamp()
@@ -637,21 +610,72 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       return {
         success: true,
-        message: `Maximum votes limit successfully updated to ${newLimit}.`
+        message: `Updated election to "${cleanTitle}" (${cleanRole}) with ${config.maxVotes}-vote cap.`
       };
     } catch (err: any) {
-      console.error('Failed to update maxVotes:', err);
+      console.error('Failed to update election config:', err);
       return {
         success: false,
-        message: err.message || 'Failed to update maximum votes limit.'
+        message: err.message || 'Failed to update election settings.'
       };
     }
   }, [isAdminLoggedIn]);
 
-  // Admin: Toggle Pause / Resume in Firebase (Protected)
+  // Admin: Add, Edit, or Remove Candidates (with uploaded photos & bios)
+  const saveCandidates = useCallback(async (updatedCandidates: Candidate[]): Promise<{ success: boolean; message: string }> => {
+    if (!isAdminLoggedIn || !auth.currentUser) {
+      return { success: false, message: 'Unauthorized: Commissioner login required.' };
+    }
+    if (!updatedCandidates || updatedCandidates.length < 2) {
+      return { success: false, message: 'At least 2 candidates are required on the ballot.' };
+    }
+
+    try {
+      const currentDocRef = doc(db, 'elections', CURRENT_ELECTION_DOC);
+      const docSnap = await getDoc(currentDocRef);
+      if (!docSnap.exists()) {
+        return { success: false, message: 'Election document not found.' };
+      }
+
+      const data = docSnap.data();
+      const sanitizedCandidates = updatedCandidates.map(c => ({
+        ...c,
+        votes: typeof c.votes === 'number' && !isNaN(c.votes) ? Math.max(0, c.votes) : 0
+      }));
+      const recalculatedTotal = sanitizedCandidates.reduce((sum, c) => sum + c.votes, 0);
+
+      await setDoc(currentDocRef, {
+        ...data,
+        candidates: sanitizedCandidates,
+        totalVotes: recalculatedTotal,
+        updatedAt: serverTimestamp()
+      }, { merge: true });
+
+      return {
+        success: true,
+        message: `Saved ${sanitizedCandidates.length} candidate profiles to the live HITMS ballot.`
+      };
+    } catch (err: any) {
+      console.error('Failed to save candidates:', err);
+      return {
+        success: false,
+        message: err.message || 'Failed to save candidate updates. Ensure uploaded photos are under 200KB each.'
+      };
+    }
+  }, [isAdminLoggedIn]);
+
+  const updateMaxVotes = useCallback(async (newLimit: number) => {
+    return updateElectionConfig({
+      title: electionState.title,
+      electionRole: electionState.electionRole,
+      maxVotes: newLimit,
+      idPrefix: electionState.idPrefix
+    });
+  }, [updateElectionConfig, electionState.title, electionState.electionRole, electionState.idPrefix]);
+
   const togglePause = useCallback(async (): Promise<{ success: boolean; message: string }> => {
     if (!isAdminLoggedIn || !auth.currentUser) {
-      return { success: false, message: 'Unauthorized: Commissioner administrator login required.' };
+      return { success: false, message: 'Unauthorized: Commissioner login required.' };
     }
 
     try {
@@ -686,53 +710,57 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [isAdminLoggedIn, totalVotes, maxVotes]);
 
-  // Admin: Reset / Start New Election in Firebase (Protected)
+  // Reset election while preserving current candidates (resetting their votes to 0) and current title/role
   const resetElectionData = useCallback(async (): Promise<{ success: boolean; message: string }> => {
     if (!isAdminLoggedIn || !auth.currentUser) {
-      return { success: false, message: 'Unauthorized: Commissioner administrator login required.' };
+      return { success: false, message: 'Unauthorized: Commissioner login required.' };
     }
 
     try {
       const currentDocRef = doc(db, 'elections', CURRENT_ELECTION_DOC);
       const docSnap = await getDoc(currentDocRef);
 
-      // 1. Archive previous election to election_history collection
       if (docSnap.exists()) {
         const oldData = docSnap.data();
         const oldCandidates: Candidate[] = Array.isArray(oldData.candidates) ? oldData.candidates : [];
         const oldTotal = oldCandidates.reduce((sum, c) => sum + (c.votes || 0), 0);
 
         if (oldTotal > 0 || oldData.status === 'COMPLETED') {
-          const [c1, c2] = oldCandidates;
-          const isTie = c1 && c2 && c1.votes === c2.votes;
-          const winner = !isTie && c1 && c2 ? (c1.votes > c2.votes ? c1 : c2) : undefined;
+          const sorted = [...oldCandidates].sort((a, b) => (b.votes || 0) - (a.votes || 0));
+          const topVotes = sorted[0]?.votes || 0;
+          const topCount = sorted.filter(c => (c.votes || 0) === topVotes).length;
+          const isTie = sorted.length > 1 && topCount > 1;
+          const winner = !isTie ? sorted[0] : undefined;
 
           const historyDocRef = doc(collection(db, 'election_history'));
           await setDoc(historyDocRef, {
             electionId: oldData.electionId || `election_${Date.now()}`,
-            title: oldData.title || 'Bano Qabil CR Election',
+            title: oldData.title || electionState.title,
+            electionRole: oldData.electionRole || electionState.electionRole,
             startedAt: oldData.startedAt || new Date().toISOString(),
             completedAt: oldData.completedAt || new Date().toLocaleString(),
             maxVotes: oldData.maxVotes || maxVotes,
             totalVotes: oldTotal,
             candidates: oldCandidates,
             isTie,
-            winnerName: winner?.name,
-            winnerVotes: winner?.votes,
+            winnerName: winner?.name || null,
+            winnerVotes: winner?.votes || 0,
             archivedAt: serverTimestamp()
           });
         }
       }
 
-      // 2. Create clean election document with 0 votes
-      const newElectionId = `bq_cr_2025_v${Date.now()}`;
-      const cleanCandidates = INITIAL_CANDIDATES.map(c => ({ ...c, votes: 0 }));
+      const newElectionId = `hitms_vote_${Date.now()}`;
+      const resetCandidates = (electionState.candidates.length > 0 ? electionState.candidates : INITIAL_CANDIDATES)
+        .map(c => ({ ...c, votes: 0 }));
 
       await setDoc(currentDocRef, {
         electionId: newElectionId,
-        title: 'Bano Qabil CR Election 2025',
+        title: electionState.title,
+        electionRole: electionState.electionRole,
+        idPrefix: electionState.idPrefix,
         version: (electionState.version || 1) + 1,
-        candidates: cleanCandidates,
+        candidates: resetCandidates,
         status: 'ACTIVE',
         maxVotes: electionState.maxVotes || DEFAULT_MAX_VOTES,
         totalVotes: 0,
@@ -742,14 +770,13 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         updatedAt: serverTimestamp()
       });
 
-      // Clear local celebratory state
       celebrationTriggeredElectionId.current = null;
       setShowWinnerModal(false);
       setLastVoteReceipt(null);
 
       return {
         success: true,
-        message: `New election initialized! All candidate votes reset to 0 / ${electionState.maxVotes || DEFAULT_MAX_VOTES}.`
+        message: `New election initialized! Candidate votes reset to 0 / ${electionState.maxVotes || DEFAULT_MAX_VOTES}.`
       };
     } catch (err: any) {
       console.error('Failed to reset election in Firebase:', err);
@@ -758,9 +785,8 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         message: err.message || 'Failed to reset election.'
       };
     }
-  }, [isAdminLoggedIn, electionState.version, electionState.maxVotes, maxVotes]);
+  }, [isAdminLoggedIn, electionState, maxVotes]);
 
-  // Fetch Election History for Admin (Protected)
   const fetchElectionHistory = useCallback(async () => {
     try {
       const historyCollection = collection(db, 'election_history');
@@ -772,7 +798,8 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         items.push({
           id: docSnap.id,
           electionId: d.electionId || docSnap.id,
-          title: d.title || 'CR Election',
+          title: d.title || 'HITMS Election',
+          electionRole: d.electionRole || 'CR',
           startedAt: d.startedAt || '',
           completedAt: d.completedAt || '',
           maxVotes: d.maxVotes || DEFAULT_MAX_VOTES,
@@ -789,22 +816,16 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, []);
 
-  // Admin Login via Firebase Google Authentication (NO PASSWORDS)
   const loginWithGoogle = useCallback(async (): Promise<{ success: boolean; message: string }> => {
     try {
       const provider = new GoogleAuthProvider();
-      // Optional: prompt user to select account
-      provider.setCustomParameters({
-        prompt: 'select_account'
-      });
+      provider.setCustomParameters({ prompt: 'select_account' });
 
       const userCredential = await signInWithPopup(auth, provider);
       const user = userCredential.user;
-
       const isAuth = await verifyAdminAuthorization(user);
 
       if (!isAuth) {
-        // Immediate sign out if unauthorized
         await signOut(auth);
         setAdminUser(null);
         setIsAdminLoggedIn(false);
@@ -819,47 +840,28 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       return {
         success: true,
-        message: `Welcome Commissioner! Authenticated securely as ${user.displayName || user.email}.`
+        message: `Welcome Commissioner! Authenticated as ${user.displayName || user.email}.`
       };
     } catch (err: any) {
       console.error('Firebase Google Auth error during admin login:', err);
-      let errorMsg = 'Google Sign-In failed. Please try again.';
-      if (err.code === 'auth/popup-closed-by-user') {
-        errorMsg = 'Sign-in popup closed before completion.';
-      } else if (err.code === 'auth/popup-blocked') {
-        errorMsg = 'Sign-in popup was blocked by browser. Please allow popups for this site.';
-      } else if (err.code === 'auth/cancelled-popup-request') {
-        errorMsg = 'Only one sign-in window allowed at a time.';
-      } else if (err.code === 'auth/network-request-failed') {
-        errorMsg = 'Network connection error. Please check your internet connection.';
-      } else if (err.message) {
-        errorMsg = err.message;
-      }
       return {
         success: false,
-        message: errorMsg
+        message: err.message || 'Google Sign-In failed. Please try again.'
       };
     }
   }, [verifyAdminAuthorization]);
 
-  // Admin Logout
   const logoutAdmin = useCallback(async () => {
     try {
       await signOut(auth);
-    } catch (err) {
-      console.error('Error signing out:', err);
     } finally {
       setAdminUser(null);
       setIsAdminLoggedIn(false);
     }
   }, []);
 
-  // Sound toggle
   const toggleSound = useCallback(() => {
-    setElectionState(prev => ({
-      ...prev,
-      soundEnabled: !prev.soundEnabled
-    }));
+    setElectionState(prev => ({ ...prev, soundEnabled: !prev.soundEnabled }));
   }, []);
 
   const openWinnerModal = useCallback(() => setShowWinnerModal(true), []);
@@ -869,30 +871,34 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (electionState.soundEnabled) playCelebrationFanfare();
   }, [electionState.soundEnabled]);
 
-  // Quick simulation helper for admin testing
   const simulateQuickVotes = useCallback(async (count: number, preference: 'c1' | 'c2' | 'balanced' = 'balanced') => {
-    if (isCompleted || totalVotes >= maxVotes) return;
+    if (!isAdminLoggedIn || isCompleted || totalVotes >= maxVotes) return;
 
     const availableSlots = maxVotes - totalVotes;
     const votesToAdd = Math.min(count, availableSlots);
     if (votesToAdd <= 0) return;
 
+    const prefix = electionState.idPrefix || '24CS';
     for (let i = 0; i < votesToAdd; i++) {
-      const mockId = `138${Math.floor(1000 + Math.random() * 8999)}`;
+      const mockId = `${prefix}${Math.floor(1000 + Math.random() * 8999)}`;
       let candIdx = 0;
       if (preference === 'c1') candIdx = 0;
       else if (preference === 'c2') candIdx = 1;
-      else candIdx = Math.random() > 0.5 ? 0 : 1;
+      else candIdx = Math.floor(Math.random() * electionState.candidates.length);
 
       const chosen = electionState.candidates[candIdx] || electionState.candidates[0];
       await castVote(mockId, chosen.id);
     }
-  }, [isCompleted, totalVotes, maxVotes, electionState.candidates, castVote]);
+  }, [isAdminLoggedIn, isCompleted, totalVotes, maxVotes, electionState.idPrefix, electionState.candidates, castVote]);
 
   return (
     <ElectionContext.Provider
       value={{
         electionId: electionState.electionId,
+        title: electionState.title,
+        electionRole: electionState.electionRole,
+        roleFullTitle,
+        idPrefix: electionState.idPrefix,
         candidates: electionState.candidates,
         voteRecords: electionState.voteRecords,
         votedStudentIds: electionState.votedStudentIds,
@@ -919,6 +925,8 @@ export const ElectionProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         verifyVoteStatus,
         resetElectionData,
         updateMaxVotes,
+        updateElectionConfig,
+        saveCandidates,
         togglePause,
         toggleSound,
         openWinnerModal,
