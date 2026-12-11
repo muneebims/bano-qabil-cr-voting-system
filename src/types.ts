@@ -1,12 +1,12 @@
 export const DEFAULT_MAX_VOTES = 100;
-export const MAX_TOTAL_VOTES = 100; // Kept for backwards compatibility fallback
+export const MAX_TOTAL_VOTES = 100;
 
 export interface Candidate {
   id: string;
   name: string;
   rollNumber: string;
-  track: string;
-  batch: string;
+  track: string; // Department / Program (e.g., BS Computer Science)
+  batch: string; // Batch / Semester (e.g., Batch 2026 • 4th Semester)
   tagline: string;
   bio: string;
   photoUrl: string;
@@ -37,6 +37,7 @@ export type ElectionStatus = 'ACTIVE' | 'PAUSED' | 'COMPLETED';
 export interface WinnerResult {
   isTie: boolean;
   winnerCandidate?: Candidate;
+  tiedCandidates?: Candidate[];
   candidates: Candidate[];
   totalVotes: number;
   maxVotes: number;
@@ -48,6 +49,7 @@ export interface ElectionHistoryItem {
   id: string;
   electionId: string;
   title: string;
+  electionRole?: string;
   startedAt: string;
   completedAt: string;
   maxVotes: number;
@@ -61,6 +63,8 @@ export interface ElectionHistoryItem {
 export interface ElectionState {
   electionId: string;
   title: string;
+  electionRole: string; // e.g., 'CR', 'President', 'Vice President', 'General Secretary'
+  idPrefix: string; // Optional batch filter (e.g., '24CS'); empty string allows all HITMS IDs
   version: number;
   candidates: Candidate[];
   voteRecords: VoteRecord[];
@@ -90,3 +94,12 @@ export interface DeveloperProfile {
   isLead?: boolean;
 }
 
+/**
+ * Helper to expand short role codes like 'CR' into full titles
+ */
+export function getRoleFullTitle(role: string): string {
+  const clean = (role || 'CR').trim();
+  if (clean.toUpperCase() === 'CR') return 'Class Representative';
+  if (clean.toUpperCase() === 'GR') return 'Girls Representative';
+  return clean;
+}
