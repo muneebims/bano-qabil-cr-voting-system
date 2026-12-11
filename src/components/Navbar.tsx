@@ -64,11 +64,11 @@ export const Navbar: React.FC<NavbarProps> = ({
                 className="w-10 h-10 rounded-lg flex items-center justify-center shadow-lg shadow-emerald-500/20 group-hover:scale-105 transition-transform"
                 style={{ background: 'linear-gradient(135deg, #00ff9c, #00897b)' }}
               >
-                <span className="font-black text-black text-xl tracking-tight">BQ</span>
+                <span className="font-black text-black text-xl tracking-tight">HITMS</span>
               </div>
               <div>
                 <h1 className="text-sm font-bold tracking-widest uppercase text-white group-hover:text-emerald-400 transition-colors">
-                  Bano Qabil
+                  HITMS
                 </h1>
                 <p className="text-[10px] text-emerald-400 opacity-85 uppercase tracking-tighter font-semibold">
                   CR Voting System
